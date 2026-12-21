@@ -1,8 +1,9 @@
 # Read-only Live Operations reporting
 
-Connector 0.3.0 includes the observational Fleet reporter in the same installation.
+Connector 0.3.2 includes the observational Fleet reporter in the same installation.
 It is a local candidate until separately validated and published. Existing public
-connector releases and the catalog pin do not acquire this capability automatically.
+connector releases do not acquire this capability automatically. Admission of this
+release requires a reviewed exact-SHA catalog update.
 
 The package ID stays `hermes-fleet-connector`. Its hidden dashboard extension is
 named `fleet-liveops`, preserving `GET /api/plugins/fleet-liveops/snapshot`.
@@ -72,12 +73,20 @@ Fresh legacy publishers keep DEV20 in restart-pending state until they transitio
 DEV19 can continue reading the compatible legacy fields during that interval.
 
 Reporting supports launch-profile Desktop/dashboard backends with the required
-in-process registry APIs. A mixed-profile process, a secondary hosted profile, or
-host-isolated plugin cannot establish that scope safely and reports unsupported.
-No policy is weakened to gain access. Messaging bots and standalone CLI activity
-are outside this reporting coverage. One healthy publisher does not establish
-that all selected profiles have opened/restarted. Registry API compatibility is
-checked independently of the connector's existing pairing capability.
+in-process registry APIs. On Hermes 1.x, where the gateway hosts chats in
+per-profile session authorities, the reporter reads those authorities through
+the gateway runner and includes a profile only when that profile's own
+`config.yaml` enables `fleet-liveops`; sessions from other profiles stay
+invisible. Older gateways keep using the legacy in-process registry, and a
+multiplexed legacy registry without an authority still fails closed. If the
+gateway exposes session-authority attributes but its read APIs are missing, the
+reporter returns `unsupported` (`runtime_api`) rather than falling back to an
+empty legacy snapshot. Host-isolated plugins report unsupported and no policy is
+weakened to gain access. Messaging bots and standalone CLI activity are outside
+this reporting coverage. One healthy
+publisher does not establish that all selected profiles have opened/restarted.
+Registry API compatibility is checked independently of the connector's existing
+pairing capability.
 
 The connector keeps the existing exact proxy path and device-session/TLS gates.
 Reporting mutations and push routes are refused. Auth failures are never converted

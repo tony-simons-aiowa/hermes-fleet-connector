@@ -15,6 +15,8 @@ import re
 import stat
 import uuid
 
+from . import VERSION
+
 CONSENT = "fleet-liveops"
 PACKAGE = "hermes-fleet-connector"
 SLUG = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}\Z")
@@ -187,7 +189,7 @@ def apply(preview):
     installed = root / "plugins" / PACKAGE
     directory(installed)
     package = json.loads(regular(installed / "dashboard/manifest.json")[0])
-    if package.get("name") != CONSENT or package.get("version") != "0.3.0":
+    if package.get("name") != CONSENT or package.get("version") != VERSION:
         raise SetupError("Install the combined connector through Hermes before applying this plan")
     if not preview["changes"] and not preview["legacy"]:
         return None

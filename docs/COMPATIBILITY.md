@@ -80,3 +80,35 @@ Local synthetic tests must establish each runtime checkpoint separately. Passing
 an import/capability test does not establish physical phone acceptance or public
 catalog acceptance. The collector's private read-only core imports are disclosed
 and can break on future Hermes releases; no core runtime objects are replaced.
+
+## Connector 0.3.1 uvicorn compatibility
+
+The 0.3.1 patch changes the plugin requirement from `uvicorn>=0.41.0,<0.42` to
+`uvicorn>=0.41.0,<0.55`. This retains the existing floor while admitting Hermes'
+current web-extra pin, `uvicorn==0.54.0`; it does not change or override Hermes'
+own dependency pin. A manifest regression test covers the version boundary, and
+a loopback HTTP smoke test exercises the connector app under the installed Uvicorn.
+Catalog admission remains a separate maintainer review.
+
+## Connector 0.3.2 gateway session reporting
+
+The 0.3.2 patch adds a read-only collector for Hermes 1.x gateways, where
+Desktop, Webapp and Fleet chats live in per-profile `SessionAuthority` objects
+instead of the legacy `tui_gateway.server._sessions` sidecar dict. The gateway
+publisher obtains the live runner through `gateway.run._gateway_runner_ref()`,
+reads authorities with `gateway.session_live_listing.live_entries()` under a
+`session:read`-only host-owner session, and joins active subagents from the
+existing delegate registry (`agent.subagents.registry`, falling back when
+`tools.delegate_tool_registry` is absent). Its other private read-only imports
+are `gateway.session_authorities.serving_authorities`,
+`gateway.session_active_list._statuses`, `gateway.session_contract.SessionActor`,
+`gateway.owner_identity.host_owner_subject`, and
+`persistence.conversation.sessions.INTERNAL_LISTING_SOURCES`. Only profiles whose
+own `config.yaml` enables `fleet-liveops` are read; malformed/unreadable profile
+configs fail closed as `unavailable`. Closed, internal, hidden and archived rows
+are excluded to match Hermes's human live picker. The selected path is used only
+when the runtime exposes the authority APIs; if a runner has authority attributes
+but those APIs are missing it reports `unsupported`/`runtime_api` instead of an
+empty legacy snapshot. Older gateways without authority attributes keep the
+legacy collector. Host-isolated plugins remain unsupported. Catalog admission
+remains a separate maintainer review.

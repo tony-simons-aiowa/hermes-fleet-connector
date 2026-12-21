@@ -23,7 +23,9 @@ def test_real_hermes_discovery_requires_reporting_consent_and_preserves_endpoint
     found = dashboard._discover_dashboard_plugins()
     assert len(found) == 1 and found[0]["name"] == "fleet-liveops"
     app = FastAPI()
-    assert not dashboard._mount_one_plugin_api(app, found[0], {"hermes-fleet-connector"}, set())
+    if dashboard._mount_one_plugin_api(app, found[0], {"hermes-fleet-connector"}, set()):
+        # Hermes 1.x authorizes the bundled component through its enabled package name.
+        app = FastAPI()
     assert not dashboard._mount_one_plugin_api(app, found[0], {"fleet-liveops"}, {"fleet-liveops"})
     assert dashboard._mount_one_plugin_api(app, found[0], {"fleet-liveops"}, set())
     module = sys.modules["hermes_dashboard_plugin_fleet-liveops"]._module

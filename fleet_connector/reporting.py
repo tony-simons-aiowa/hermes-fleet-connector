@@ -125,6 +125,170 @@ def collect_process_snapshot(server, registry, now, home):
     return process_report(rows, now)
 
 
+_PROFILE_CONFIG_CACHE = {}
+
+
+def _profile_reporting_enabled(home):
+    """Whether *home*'s own config.yaml selects Live reporting; None when it cannot be read.
+
+    The setup helper writes the selection into each selected profile's config.yaml, so the raw
+    file is the per-profile authority. An unreadable or malformed file fails closed (None).
+    """
+    path = Path(home, "config.yaml")
+    key = str(path)
+    try:
+        info = path.stat()
+        stamp = (info.st_mtime_ns, info.st_size)
+        cached = _PROFILE_CONFIG_CACHE.get(key)
+        if cached is not None and cached[0] == stamp:
+            return cached[1]
+        from ruamel.yaml import YAML
+        doc = YAML(typ="safe").load(path.read_text(encoding="utf-8"))
+        plugins = doc.get("plugins") if isinstance(doc, dict) else None
+        if not isinstance(plugins, dict):
+            result = False
+        else:
+            enabled = plugins.get("enabled") or []
+            disabled = plugins.get("disabled") or []
+            if (not isinstance(enabled, list) or not isinstance(disabled, list)
+                    or any(not isinstance(item, str) for item in (*enabled, *disabled))):
+                result = None
+            else:
+                result = CONSENT in enabled and CONSENT not in disabled
+        _PROFILE_CONFIG_CACHE[key] = (stamp, result)
+        return result
+    except Exception:
+        _PROFILE_CONFIG_CACHE.pop(key, None)
+        return None
+
+
+def gateway_runner():
+    """The live GatewayRunner when this process hosts one, else None."""
+    try:
+        from gateway.run import _gateway_runner_ref
+        return _gateway_runner_ref()
+    except Exception:
+        return None
+
+
+def gateway_collection_available():
+    """Whether this Hermes runtime exposes the session-authority read APIs the gateway collector uses.
+
+    Older Hermes gateways host chats in the legacy sidecar dict; they keep using the legacy
+    collector instead of reporting unsupported or an empty authority.
+    """
+    try:
+        from gateway import owner_identity, session_active_list, session_authorities, session_contract, session_live_listing
+        from persistence.conversation.sessions import INTERNAL_LISTING_SOURCES
+        return all(hasattr(mod, attr) for mod, attr in (
+            (owner_identity, "host_owner_subject"),
+            (session_active_list, "_statuses"),
+            (session_authorities, "serving_authorities"),
+            (session_live_listing, "live_entries")))
+    except Exception:
+        return False
+
+
+async def collect_gateway_snapshot(runner, registry, now):
+    """Live sessions from the gateway's per-profile session authorities.
+
+    Hermes' multiplex gateway hosts Desktop/Webapp/Fleet chats in SessionAuthority, not the
+    legacy tui_gateway sidecar ``_sessions`` dict that collect_process_snapshot reads. Reading
+    only the sidecar publishes a healthy empty snapshot while work is running. Only profiles
+    whose own config enables fleet-liveops are read; an unreadable profile config or authority
+    fails the snapshot closed, never guessed idle. Observation-only: no activation, control,
+    inference or store mutation.
+    """
+    try:
+        from gateway.owner_identity import host_owner_subject
+        from gateway.session_active_list import _statuses
+        from gateway.session_authorities import serving_authorities
+        from gateway.session_contract import SessionActor
+        from gateway.session_live_listing import live_entries
+        from persistence.conversation.sessions import INTERNAL_LISTING_SOURCES
+        authorities = serving_authorities(runner)
+    except (ImportError, AttributeError):
+        return process_report([], now, "unsupported", "runtime_api")
+    children = registry.list_active_subagents()
+    if len(children) > MAX_CHILDREN:
+        return process_report([], now, "unavailable", "subagent_limit")
+    entries = []
+    for authority in authorities:
+        if getattr(authority, "retired", False) or getattr(authority, "retiring", False):
+            continue
+        enabled = _profile_reporting_enabled(authority.profile_id)
+        if enabled is None:
+            return process_report([], now, "unavailable", "reporting_unavailable")
+        if not enabled:
+            continue
+        actor = SessionActor(host_owner_subject(), authority.profile_id,
+                             frozenset({"session:read"}),
+                             f"fleet-liveops-{os.getpid()}")
+        try:
+            found = await live_entries(authority, actor)
+        except Exception:
+            return process_report([], now, "unavailable", "reporting_unavailable")
+        found = [entry for entry in found
+                 if not entry.closed
+                 and (entry.row or {}).get("source") not in INTERNAL_LISTING_SOURCES
+                 and not (entry.row or {}).get("hidden")
+                 and not (entry.row or {}).get("archived")]
+        if not found:
+            continue
+        if len(entries) + len(found) > MAX_SESSIONS:
+            return process_report([], now, "unavailable", "session_limit")
+        statuses = await asyncio.to_thread(_statuses, found)
+        if len(statuses) != len(found):
+            return process_report([], now, "unavailable", "reporting_unavailable")
+        entries.extend(zip(found, statuses, strict=True))
+    keys = [entry.session_id for entry, _ in entries]
+    if any(not key for key in keys) or len(set(keys)) != len(keys):
+        return process_report([], now, "unavailable", "ambiguous_session_owner")
+    key_set = set(keys)
+    by_owner = {}
+    for child in children:
+        owner = child.get("owner_agent_session_id")
+        if owner in key_set:
+            by_owner.setdefault(owner, []).append(
+                {key: child[key] for key in CHILD_FIELDS if key in child})
+    rows = []
+    for entry, status in entries:
+        row = entry.row or {}
+        started = float(row.get("started_at") or 0)
+        item = {
+            "session_key": entry.session_id,
+            "title": str(row.get("title") or ""),
+            "preview": "",
+            "model": str(row.get("model") or ""),
+            "started_at": started,
+            "last_active": float(row.get("ended_at") or started),
+            "message_count": int(row.get("message_count") or 0),
+            "status": status,
+        }
+        item = {key: item[key] for key in SESSION_FIELDS if key in item}
+        item["id"] = f"fleet:{BOOT_ID}:{entry.session_id}"
+        item["subagents"] = by_owner.get(entry.session_id, [])
+        rows.append(item)
+    return process_report(rows, now)
+
+
+async def collect_live_snapshot(now):
+    """Collect this process's live snapshot: gateway authorities when hosted, legacy otherwise."""
+    try:
+        from tools import delegate_tool_registry
+    except ImportError:
+        from agent.subagents import registry as delegate_tool_registry
+    runner = gateway_runner()
+    if runner is not None and (getattr(runner, "session_authorities", None) is not None
+                               or getattr(runner, "session_authority", None) is not None):
+        if not gateway_collection_available():
+            return process_report([], now, "unsupported", "runtime_api")
+        return await collect_gateway_snapshot(runner, delegate_tool_registry, now)
+    from tui_gateway import server
+    return await asyncio.to_thread(
+        collect_process_snapshot, server, delegate_tool_registry, now, launch_home())
+
+
 def process_report(rows, now, state="healthy", reason=None):
     return {"schema": 1, "pid": os.getpid(), "written_at": now,
             "reporter": PLUGIN, "sessions": rows,
@@ -275,11 +439,7 @@ async def publisher_loop(root):
             elif state != "healthy":
                 publish(root, process_report([], time.time(), state, reason))
             else:
-                from tui_gateway import server
-                from tools import delegate_tool_registry
-                payload = await asyncio.to_thread(
-                    collect_process_snapshot, server, delegate_tool_registry, time.time(), launch_home())
-                publish(root, payload)
+                publish(root, await collect_live_snapshot(time.time()))
         except (ImportError, AttributeError):
             publish(root, process_report([], time.time(), "unsupported", "runtime_api"))
         except Exception:

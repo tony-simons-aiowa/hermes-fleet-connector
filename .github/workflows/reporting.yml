@@ -12,6 +12,7 @@ jobs:
           - 818c13be1dc4fd28987e1e881a9408224afd4535
           - ca069e12239a2c8d13887ac9f983557d00bdcfd2
           - e31c674f7c523070f48f3baad0650c2fdd7ef6e5
+          - a6a705983d77be85fa50121eb5f7768f4f6c321d
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     env:
