@@ -35,6 +35,7 @@ discovery, consent, router lifespan, GET-only proxy, retained credentials, safe
 source packaging. Use a disposable HERMES_HOME and explicit read-only Hermes source
 on PYTHONPATH. Never point tests at the installed profile or service.
 
-The GitHub reporting workflow uses three immutable Hermes source checkpoints on
-macOS and Linux. Its prepared archives are not uploaded or published. Physical
-phone, live gateway, OS-specific and catalog acceptance remain separate gates.
+The GitHub reporting workflow uses four immutable Hermes source checkpoints on
+macOS and Linux, including a Hermes 1.x gateway commit with session authorities.
+Its prepared archives are not uploaded or published. Physical phone, live
+gateway, OS-specific and catalog acceptance remain separate gates.

@@ -1,5 +1,5 @@
 name: hermes-fleet-connector
-version: 0.3.1
+version: 0.3.2
 description: "Connect Hermes Fleet phones and observe selected Hermes backend profiles with read-only Live Operations reporting."
 author: Hermes Fleet
 kind: standalone

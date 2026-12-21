@@ -172,7 +172,10 @@ def test_real_hermes_runtime_exposes_checked_observation_contract(tmp_path, monk
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     (tmp_path / "config.yaml").write_text("plugins:\n  enabled: [fleet-liveops]\n")
     from tui_gateway import server
-    from tools import delegate_tool_registry
+    try:
+        from tools import delegate_tool_registry
+    except ImportError:
+        from agent.subagents import registry as delegate_tool_registry
     from fleet_connector.compat import require_reporting_apis
     require_reporting_apis(server, delegate_tool_registry)
     value = R.collect_process_snapshot(server, delegate_tool_registry, time.time(), tmp_path)
@@ -192,3 +195,157 @@ def test_effective_consent_and_host_policy_are_preserved(monkeypatch):
     monkeypatch.setattr(commands, "_get_disabled_set", lambda: set())
     monkeypatch.setattr(isolation, "isolation_mode", lambda: "host")
     assert R.runtime_policy() == ("unsupported", "host_isolation")
+
+
+def _gateway_env(monkeypatch, tmp_path):
+    for module in ("gateway.owner_identity", "gateway.session_active_list",
+                   "gateway.session_authorities", "gateway.session_live_listing"):
+        pytest.importorskip(module)
+    import gateway.owner_identity as owner
+    import gateway.session_active_list as active
+    import gateway.session_authorities as auths
+    import gateway.session_live_listing as listing
+    enabled = tmp_path / "enabled"; enabled.mkdir()
+    (enabled / "config.yaml").write_text("plugins:\n  enabled:\n    - fleet-liveops\n")
+    disabled = tmp_path / "disabled"; disabled.mkdir()
+    (disabled / "config.yaml").write_text("plugins:\n  enabled: []\n")
+    entry = NS(session_id="sess-1", closed=False,
+               row={"title": "Live title", "source": "cli", "model": "m",
+                    "started_at": 100.0, "ended_at": None, "message_count": 4},
+               handle=NS(execution_state="running"), live=NS(), pending=[])
+    armed = NS(profile_id=str(enabled), retired=False, retiring=False)
+    idle = NS(profile_id=str(disabled), retired=False, retiring=False)
+    called = []
+    async def live_entries(authority, actor):
+        called.append((authority.profile_id, actor.capabilities))
+        return [entry] if authority.profile_id == str(enabled) else []
+    monkeypatch.setattr(auths, "serving_authorities", lambda runner: [armed, idle])
+    monkeypatch.setattr(listing, "live_entries", live_entries)
+    monkeypatch.setattr(active, "_statuses", lambda entries: ["working" for _ in entries], raising=False)
+    monkeypatch.setattr(owner, "host_owner_subject", lambda: "uid:501")
+    child = {"subagent_id": "sub-1", "goal": "G", "owner_agent_session_id": "sess-1",
+             "handler": "PRIVATE"}
+    registry = NS(list_active_subagents=lambda: [child])
+    runner = NS(session_authorities=object())
+    return runner, registry, called, enabled
+
+
+def test_gateway_collector_reads_enabled_authority_and_joins_subagents(monkeypatch, tmp_path):
+    runner, registry, called, enabled = _gateway_env(monkeypatch, tmp_path)
+    value = asyncio.run(R.collect_gateway_snapshot(runner, registry, 200.0))
+    assert value["reporting"]["state"] == "healthy"
+    assert len(value["sessions"]) == 1
+    row = value["sessions"][0]
+    assert row["id"].startswith("fleet:") and row["session_key"] == "sess-1"
+    assert row["title"] == "Live title" and row["status"] == "working"
+    assert row["subagents"] == [{"subagent_id": "sub-1", "goal": "G"}]
+    assert "PRIVATE" not in json.dumps(value)
+    assert [profile for profile, _ in called] == [str(enabled)]
+    assert called[0][1] == frozenset({"session:read"})
+
+
+def test_gateway_collector_fails_closed_when_authority_unreadable(monkeypatch, tmp_path):
+    runner, registry, _, enabled = _gateway_env(monkeypatch, tmp_path)
+    (enabled / "config.yaml").write_text("plugins: [broken\n")
+    value = asyncio.run(R.collect_gateway_snapshot(runner, registry, 200.0))
+    assert value["reporting"]["state"] == "unavailable"
+    assert value["reporting"]["reason"] == "reporting_unavailable"
+    assert value["sessions"] == []
+    (enabled / "config.yaml").write_text("plugins:\n  enabled:\n    - fleet-liveops\n")
+    async def boom(authority, actor):
+        raise RuntimeError("PRIVATE")
+    import gateway.session_live_listing as listing
+    monkeypatch.setattr(listing, "live_entries", boom)
+    value = asyncio.run(R.collect_gateway_snapshot(runner, registry, 200.0))
+    assert value["reporting"]["state"] == "unavailable"
+    assert value["sessions"] == [] and "PRIVATE" not in json.dumps(value)
+
+
+def _live_entry(sid, *, closed=False, **row_extra):
+    row = {"title": sid, "source": "cli", "model": "m", "started_at": 100.0,
+           "ended_at": None, "message_count": 1}
+    row.update(row_extra)
+    return NS(session_id=sid, closed=closed, row=row,
+              handle=NS(execution_state="idle"), live=NS(), pending=[])
+
+
+def test_gateway_collector_filters_closed_internal_hidden_and_archived(monkeypatch, tmp_path):
+    runner, registry, _, enabled = _gateway_env(monkeypatch, tmp_path)
+    from persistence.conversation.sessions import INTERNAL_LISTING_SOURCES
+    internal = sorted(INTERNAL_LISTING_SOURCES)[0] if INTERNAL_LISTING_SOURCES else "kanban"
+    entries = [
+        _live_entry("visible"),
+        _live_entry("closed", closed=True),
+        _live_entry("hidden", hidden=True),
+        _live_entry("archived", archived=True),
+        _live_entry("internal", source=internal),
+    ]
+    import gateway.session_live_listing as listing
+    async def live_entries(authority, actor):
+        return entries if str(authority.profile_id) == str(enabled) else []
+    monkeypatch.setattr(listing, "live_entries", live_entries)
+    value = asyncio.run(R.collect_gateway_snapshot(runner, registry, 200.0))
+    assert value["reporting"]["state"] == "healthy"
+    assert [row["session_key"] for row in value["sessions"]] == ["visible"]
+
+
+def test_gateway_collector_rejects_duplicates_and_session_limit(monkeypatch, tmp_path):
+    runner, registry, _, enabled = _gateway_env(monkeypatch, tmp_path)
+    import gateway.session_live_listing as listing
+    dup = _live_entry("same", handle=NS(execution_state="idle"))
+    async def live_entries(authority, actor):
+        return [dup, dup] if str(authority.profile_id) == str(enabled) else []
+    monkeypatch.setattr(listing, "live_entries", live_entries)
+    value = asyncio.run(R.collect_gateway_snapshot(runner, registry, 200.0))
+    assert value["reporting"]["state"] == "unavailable"
+    assert value["reporting"]["reason"] == "ambiguous_session_owner"
+    monkeypatch.setattr(R, "MAX_SESSIONS", 1)
+    async def two(authority, actor):
+        return [_live_entry("one"), _live_entry("two")] if str(authority.profile_id) == str(enabled) else []
+    monkeypatch.setattr(listing, "live_entries", two)
+    value = asyncio.run(R.collect_gateway_snapshot(runner, registry, 200.0))
+    assert value["reporting"]["state"] == "unavailable"
+    assert value["reporting"]["reason"] == "session_limit"
+
+
+def test_gateway_collector_skips_retired_authority(monkeypatch, tmp_path):
+    runner, registry, _, enabled = _gateway_env(monkeypatch, tmp_path)
+    import gateway.session_authorities as auths
+    monkeypatch.setattr(auths, "serving_authorities", lambda runner: [
+        NS(profile_id=str(enabled), retired=True, retiring=False)])
+    value = asyncio.run(R.collect_gateway_snapshot(runner, registry, 200.0))
+    assert value["reporting"]["state"] == "healthy" and value["sessions"] == []
+
+
+def test_gateway_collector_rejects_malformed_plugin_list(monkeypatch, tmp_path):
+    runner, registry, _, enabled = _gateway_env(monkeypatch, tmp_path)
+    (enabled / "config.yaml").write_text("plugins:" + chr(10) + "  enabled: fleet-liveops" + chr(10))
+    value = asyncio.run(R.collect_gateway_snapshot(runner, registry, 200.0))
+    assert value["reporting"]["state"] == "unavailable"
+    assert value["reporting"]["reason"] == "reporting_unavailable"
+
+
+def test_collect_live_snapshot_selects_gateway_or_fails_closed(monkeypatch, tmp_path):
+    called = []
+    async def fake_gateway(runner, registry, now):
+        called.append("gateway")
+        return R.process_report([], now)
+    def fake_legacy(server, registry, now, home):
+        called.append("legacy")
+        return R.process_report([], now)
+    monkeypatch.setattr(R, "collect_gateway_snapshot", fake_gateway)
+    monkeypatch.setattr(R, "collect_process_snapshot", fake_legacy)
+    monkeypatch.setattr(R, "launch_home", lambda: tmp_path)
+    monkeypatch.setattr(R, "gateway_runner", lambda: NS(session_authorities=object()))
+    monkeypatch.setattr(R, "gateway_collection_available", lambda: True)
+    value = asyncio.run(R.collect_live_snapshot(200.0))
+    assert called == ["gateway"] and value["reporting"]["state"] == "healthy"
+    called.clear()
+    monkeypatch.setattr(R, "gateway_collection_available", lambda: False)
+    value = asyncio.run(R.collect_live_snapshot(200.0))
+    assert called == [] and value["reporting"]["state"] == "unsupported"
+    assert value["reporting"]["reason"] == "runtime_api"
+    called.clear()
+    monkeypatch.setattr(R, "gateway_runner", lambda: None)
+    value = asyncio.run(R.collect_live_snapshot(200.0))
+    assert called == ["legacy"]
